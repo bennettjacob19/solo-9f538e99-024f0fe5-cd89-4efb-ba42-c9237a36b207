@@ -1,0 +1,17 @@
+# 小保留上限演示覆盖层: 把配对查询历史压到 8 条, 便于在 /docs 直接观察
+#   1) 连续发包后最早的配对记录退出查询历史(pair-retired), 查询只留最近 8 条
+#   2) 退出历史的记录: 期限内迟到的另一帧照常配对; 逾期在事件中记缺帧(pair-timeout)
+#   3) 暂缓一路再恢复: 旧 Follow_Up 仍按本路驻留修正, 两路 UDP 下游均可实收
+#
+# 用法:
+#   docker compose -f docker-compose.yml -f docker-compose.demo.yml up --build
+#   docker compose -f docker-compose.yml -f docker-compose.demo.yml run --rm drill-demo
+#
+# 仅覆盖环境变量, 其余配置继承 docker-compose.yml。
+
+services:
+  ptp-tc:
+    environment:
+      PAIRS_KEEP: "8"
+      PAIR_TIMEOUT_S: "1.2"
+      EVENT_LOG_PATH: "/app/data/events-demo.jsonl"

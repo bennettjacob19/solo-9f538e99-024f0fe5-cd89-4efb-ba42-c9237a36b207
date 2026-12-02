@@ -6,9 +6,10 @@ FastAPI 提供控制/观测 API 与中文仪表盘，引擎在本地经真实 UD
 
 - 配对键：**时钟域 domainNumber + 源端口标识 sourcePortIdentity（ClockIdentity+portNumber）+ sequenceId**
 - `Follow_Up` 允许先到：先缓存，`Sync` 到达后配对；超过配对超时仍缺一半则记录 `timeout/missing`
+- **配对历史分两层**：查询历史只保留最近创建的 `PAIRS_KEEP` 条（默认 2000，可用环境变量/`docker-compose.demo.yml` 调到 8 演示）；超出的记录**退出查询但不销毁**——看门狗继续计时（期限内补帧仍配对、逾期照记缺帧），在途两路 worker 仍凭键核算驻留，配对与转发都结束后才回收
 - 每条出口路径独立 FIFO：**先发出 Sync，再发出 Follow_Up**
 - 驻留 = 该路 `Sync` 从入站 UDP 回调到本口 `sendto` 的单调时钟时长（`perf_counter_ns`）
-- 转发 `Follow_Up` 前，把 **本路驻留（ns，按 PTP correctionField 的 2^-16 ns 定点编码）加到原修正值**
+- 转发 `Follow_Up` 前，把 **本路驻留（ns，按 PTP correctionField 的 2^-16 ns 定点编码）加到原修正值**；记录缺失无法核算时**绝不原样发出漏加驻留的旧 Follow_Up**，改为记事件丢弃
 - 可从 `/docs` 一键调换入包顺序、暂缓/恢复任一路出口、设置单口延迟；实时查看两路实收报文与修正值
 
 ## 快速开始（Docker Compose）
@@ -38,7 +39,11 @@ UDP 端口（已映射到宿主机）：
 # 容器内自动跑完整场景核验(单口延迟/乱序/暂缓/超时/外部UDP), 结果写入 ./data/verify-report.json
 docker compose --profile drill run --rm drill
 
-# 容器内跑 16 个编解码+引擎单元测试
+# 小保留上限(PAIRS_KEEP=8)演示: 历史淘汰/期限内补帧/逾期缺帧/暂缓恢复修正, 19 项断言
+docker compose -f docker-compose.yml -f docker-compose.demo.yml up --build          # 起服务
+docker compose -f docker-compose.yml -f docker-compose.demo.yml run --rm drill-demo
+
+# 容器内跑编解码+引擎单元测试(含 3 个历史淘汰回归用例)
 docker compose --profile test run --rm test
 ```
 
@@ -98,6 +103,8 @@ python scripts/collector.py --port 3301 --name A路                         # �
    ├─ Sync 先到: 建记录, 两路立刻各排一个 Sync 任务; 启动超时看门狗
    ├─ Follow 先到: 缓存 follow_msg, 状态 awaiting-sync; Sync 到达后配对并按序补排
    ├─ 配对成功: status=paired, order=sync-first|follow-first, 取消看门狗
+   ├─ 历史淘汰: 查询历史仅留最近 PAIRS_KEEP 条; 超出者置 retired 退出查询(不删除),
+   │            看门狗与在途转发继续有效, 配对+两路转发结束后 reclaim
    └─ 超时: status=timeout, missing=follow|sync, 事件+JSONL 记录;
             孤儿 Follow 默认 drop(可配置 forward-raw)
    │
@@ -125,18 +132,21 @@ scripts/
   ptp_drill.py      独立 stdlib UDP GM 客户端(可在容器外/另一容器运行)
   collector.py      独立 UDP 下游采集器
   run_scenarios.py  端到端 35 项断言核验(报告 JSON + 退出码)
+  run_eviction_demo.py 小保留上限专项: 淘汰/补帧/缺帧/暂缓恢复, 19 项断言
 tests/
   test_ptp_codec.py 编解码/定点修正/配对键
-  test_engine.py    真实 UDP 环回引擎测试(配对/乱序/超时/暂缓/延迟/外部 socket/reset)
-docker-compose.yml  ptp-tc + drill(profile) + test(profile)
+  test_engine.py    真实 UDP 环回引擎测试(配对/乱序/超时/暂缓/延迟/外部 socket/reset/历史淘汰回归)
+docker-compose.yml       ptp-tc + drill(profile) + drill-demo(profile) + test(profile)
+docker-compose.demo.yml  小保留上限覆盖层(PAIRS_KEEP=8), 与主 compose 叠加使用
 Dockerfile          python:3.11-slim + uvicorn
 ```
 
 ## 测试
 
 ```bash
-python -m unittest discover -s tests -v     # 16 个测试
-python scripts/run_scenarios.py            # 需先启动服务, 35 项 E2E 断言
+python -m unittest discover -s tests -v     # 23 个测试(编解码 8 + 引擎 11 + 存储淘汰 4)
+python scripts/run_scenarios.py             # 需先启动服务, 35 项 E2E 断言
+python scripts/run_eviction_demo.py         # 小保留上限专项, 19 项断言(建议配 docker-compose.demo.yml)
 ```
 
 实测结果与环境限制见 **[DELIVERY.md](DELIVERY.md)**。

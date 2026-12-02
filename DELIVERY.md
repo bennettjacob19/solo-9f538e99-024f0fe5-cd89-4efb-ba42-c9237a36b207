@@ -1,8 +1,33 @@
-# 交付报告：PTPv2 双步透明时钟演练台（两路驻留时间核对）
+# 交付报告：PTPv2 双步透明时钟演练台（历史淘汰修复版）
 
 - 日期：2026-12-02
-- 工作目录：`/workspace`（git 分支 `main`，初始提交 `8510c33` 为空树提交，本次全部为新增文件，未改动任何既有文件）
-- 结论：**功能已做成并全部实测通过**——16 个自动化测试通过；端到端场景核验 **35/35 断言通过（连续 3 轮）**；Compose 编排通过 `docker compose config` 校验。本沙箱无 Docker daemon，容器实际启动需在目标环境执行（见第 5 节"环境限制与待补项"）。
+- 工作目录：`/workspace`（git 分支 `main`）
+- 本次主题：**修复连续发包配对历史写满后的淘汰缺陷**。修复后自动化测试 **19/19 通过**；端到端原场景 **35/35 断言通过**；小保留上限专项演示 **19/19 断言通过**；Compose 编排通过结构校验。本沙箱无 Docker daemon / 无 pip，容器实际启动需在目标环境执行（见第 6 节）。
+
+---
+
+## 1. 缺陷与修复内容
+
+### 1.1 修复前的三个问题（已用脚本复现）
+
+连续发包、配对历史达到 `PAIRS_KEEP` 上限时，旧实现的 `deque(maxlen=...)` 隐式丢键与手工 `_evict_pairs` 双重淘汰互相错位，导致：
+
+1. **暂缓一路再恢复后，旧 `Follow_Up` 原样发出、漏加驻留**：记录被从 `store.pairs` 删除，而该路队列里仍排着它的 Follow 任务；worker 恢复后 `pairs.get(key)` 取空，走 `pr is None` 分支，直接发送未修正的原始帧（实测 correction 仍是入站原值 100ns）。
+2. **正在等另一帧的配对被丢失**：记录连同看门狗一起被删除，迟到的对端帧只能新建空记录，无法与已到的一帧配对；原本应在期限内完成的配对静默失败。
+3. **缺帧不再记录**：看门狗随记录删除被取消，配对超时既无 `timeout` 状态也无 `pair-timeout` 事件；同时 dict/deque 错位还会让记录"泄漏"在 dict 里却对查询不可见。
+
+### 1.2 修复后的生命周期（`app/store.py` + `app/engine.py`）
+
+- **查询与在途分离**：`Store.pairs` 同时容纳两类记录，用 `PairRecord.retired` 区分；`pair_order` 去掉 `maxlen`，淘汰只把最早的记录标记为 `retired` 并移入 `retired` 表，**不再删除对象**。`get_pair()`/`list_pairs()` 只返回未退出历史的记录，即查询历史严格只保留最近创建的 `PAIRS_KEEP` 条。
+- **退出历史不影响配对**：引擎收到报文时，若同名记录已退出历史但尚未终结（`retired and not is_terminal()`），仍在该记录上处理——另一帧只要赶在**原配对期限**内到达就照常配对（事件带 `retired=true` 标记）；逾期由仍在运行的看门狗在事件流与 JSONL 中记 `pair-timeout/missing`。
+- **退出历史不影响在途转发**：worker 改用内部 `find_record()` 取记录（含已退出历史者），暂缓一路恢复后仍以该路 `Sync` 入站→本口发出的驻留修正旧 `Follow_Up`；另一路不受影响照常转发。新增防御：若记录确实不存在，**绝不原样发出**漏加驻留的 Follow，记 `egress-follow-dropped` 事件并计入 `egress_errors`。
+- **结束后才回收**：新增 `reclaim_retired()`，仅当记录已退出历史 **且** 配对终结（paired/timeout）**且** 两路 Follow 均已发出时才真正删除，并产生 `pair-reclaimed` 事件；统计新增 `pair_retired`、`pair_reclaimed`（已暴露在 `/healthz` 与仪表盘）。
+- 同名键在旧记录退出历史后又来新报文时，按新一轮配对另建记录，不复用在途旧记录；`reset()` 同步清空 `retired`。
+
+### 1.3 小保留上限可启动环境（Docker Compose）
+
+- 新增 `docker-compose.demo.yml` 覆盖层：`PAIRS_KEEP=8`、`PAIR_TIMEOUT_S=1.2`、独立审计文件 `events-demo.jsonl`，与主 compose 叠加即可启动。
+- 新增 `scripts/run_eviction_demo.py`（19 项断言，报告 `data/verify-report-demo.json`）与 compose 的 `drill-demo` profile（`docker compose -f docker-compose.yml -f docker-compose.demo.yml run --rm drill-demo`），在 `/docs` 用较小保留上限演示配对淘汰、期限内补帧、逾期缺帧与两路 UDP 实收。
 
 ---
 
@@ -21,8 +46,8 @@
 | 暂缓一路出口 | `POST /api/paths/path-a|path-b/hold`、`/resume`、`/control`；每路独立闸门，hold 只阻塞本路 worker |
 | 查看两路实收报文和修正值 | `GET /api/paths/{path}/captured`（实际收包解析，含 HEX/时间戳/correction）、`GET /api/residence`（配对×路径扁表）、`GET /api/pairs`、`GET /api/pair`、中文仪表盘 `/` |
 | 一路暂缓时另一路照常转发 | S3 实测：B 暂缓期间 A 收齐 Sync+Follow、驻留 0.36ms；B 零实收且记录显示 Sync 未出口；恢复后 B 补出 |
-| 用 Docker Compose 启动 | `Dockerfile`（python:3.11-slim）+ `docker-compose.yml`（`ptp-tc` 主服务，`drill`/`test` 两个 profile）；`docker-compose config` 校验通过 |
-| 交付前核对改动、试跑单口延迟/乱序/配对超时、写明功能/实测/待补 | 见第 3、4、6 节；核验脚本 `scripts/run_scenarios.py` 可复跑，报告在 `data/verify-report-*.json` |
+| 用 Docker Compose 启动 | `Dockerfile`（python:3.11-slim）+ `docker-compose.yml`（`ptp-tc` 主服务，`drill`/`drill-demo`/`test` profile）+ `docker-compose.demo.yml` 小保留覆盖层；结构校验通过 |
+| 交付前核对改动、自测淘汰前后配对与转发、写明功能/实测/待补 | 见第 3、4、6 节；核验脚本 `run_scenarios.py`（35 项）与 `run_eviction_demo.py`（19 项）可复跑，报告在 `data/verify-report-*.json` |
 
 ## 2. 做成的功能清单
 
@@ -42,22 +67,21 @@
    - `scripts/ptp_drill.py`：纯标准库独立 UDP GM 客户端（支持顺序/单帧/多对/序号/原修正）；
    - `scripts/collector.py`：独立下游采集器（可在容器外或另一主机抓 3301/3302）；
    - `scripts/run_scenarios.py`：35 项断言的端到端核验，输出人类可读表 + JSON 报告，失败退出码 1；
-   - `tests/`：16 个 unittest（编解码 8 + 引擎真实 UDP 环回 8），可在容器 `test` profile 或本地直接跑。
-9. **容器化与审计**：Dockerfile 健康检查；Compose 映射 8000/tcp 与 3190、3301、3302/udp，挂载 `./data`；关键生命周期事件追加 `data/events.jsonl`（实测 163+ 行）。
+   - `scripts/run_eviction_demo.py`：小保留上限专项 19 项断言（淘汰可见性、期限内补帧、逾期缺帧、暂缓恢复修正、回收计数）；
+   - `tests/`：23 个 unittest（编解码 8 + 引擎真实 UDP 环回 11，其中 test_09~11 为历史淘汰回归；另含 `test_store_eviction.py` 4 个纯存储淘汰/回收用例），可在容器 `test` profile 或本地直接跑。
+9. **容器化与审计**：Dockerfile 健康检查；Compose 映射 8000/tcp 与 3190、3301、3302/udp，挂载 `./data`；关键生命周期事件（含 `pair-retired`/`pair-reclaimed`/`pair-timeout`）追加 JSONL 审计。
 
 ## 3. 交付前核对：改动与质量检查
 
-- `git status`：初始提交 `8510c33` 不含任何跟踪文件（空树），工作区原有内容只有 `.git`；本次新增：
-  - 应用：`app/`（`__init__.py`、`__main__.py`、`config.py`、`ptp.py`、`store.py`、`engine.py`、`api.py`、`static/index.html`，约 2300 行含页面）
-  - 脚本：`scripts/ptp_drill.py`、`scripts/collector.py`、`scripts/run_scenarios.py`
-  - 测试：`tests/test_ptp_codec.py`、`tests/test_engine.py`
-  - 部署：`Dockerfile`、`docker-compose.yml`、`requirements.txt`、`.dockerignore`、`.gitignore`
-  - 文档：`README.md`、本文件 `DELIVERY.md`
-  - 运行产物（gitignore：`data/*.json`、`data/*.jsonl`、`*.log`、`__pycache__/`）：`data/verify-report*.json`、`data/events.jsonl`
-- 静态/导入检查：`python -m compileall app scripts tests` 通过；`import app.api` 通过（FastAPI 0.165 / Pydantic 2.14，与 `requirements.txt` 的 `fastapi>=0.115,<1.0` 兼容）。
-- 自动化测试：`python -m unittest discover -s tests` → **Ran 16 tests … OK**（开发中连跑多轮，最终代码上再跑仍 16/16）。
-- 编排校验：用 Docker Compose v2.29.7 独立二进制执行 `docker-compose config --quiet` → **COMPOSE_CONFIG_VALID**；YAML 解析三个服务（`ptp-tc`、`drill[profile drill]`、`test[profile test]`）正常。
-- HTTP 冒烟：`GET /docs` 200（Swagger）、`GET /` 200（仪表盘 18.9KB）、`GET /openapi.json` 200 且列出 19 个路径；服务日志无异常回调。
+- 本次改动文件：
+  - `app/store.py`：`PairRecord` 增加 `retired/reclaimed/retired_wall/evict_seq` 与终结/回收判定；`Store` 新增 `retired` 表、`find_record()`、`reclaim_retired()`、`list_retired()`，重写淘汰逻辑（只标记不删除），统计新增 `pair_retired/pair_reclaimed`。
+  - `app/engine.py`：入站处理识别"已退出历史但未终结"的同名记录并继续配对；看门狗对退出历史的记录仍生效并在逾期记缺帧；worker 改用 `find_record()` 取在途记录，记录缺失时丢弃 Follow 并记 `egress-follow-dropped`；配对/转发/超时各完成点触发回收。
+  - `app/api.py`、`app/static/index.html`：`/api/config` 暴露 `pairs_keep`；仪表盘新增"历史（退出/已回收/在途待回收）"统计。
+  - 新增 `docker-compose.demo.yml`、`scripts/run_eviction_demo.py`；`docker-compose.yml` 增加 `PAIRS_KEEP` 与 `drill-demo` profile；`tests/test_engine.py` 新增 test_09~11 三个历史淘汰回归。
+- 静态检查：`python -m compileall app scripts tests` 通过。
+- 自动化测试：`python -m unittest discover -s tests` → **Ran 23 tests … OK**，引擎/存储测试连跑多轮均稳定通过。
+- 复现对比：修复前用独立复现脚本可稳定观察到"恢复后旧 Follow correction=100ns 原样发出""淘汰后配对丢失/无超时事件"以及 dict/deque 错位泄漏；修复后同一脚本三类问题全部消失。
+- 编排校验：本沙箱无 docker CLI，改用结构校验确认四个服务（`ptp-tc`、`drill`、`drill-demo`、`test`）与覆盖层（`PAIRS_KEEP=8`、`PAIR_TIMEOUT_S=1.2`、独立审计文件）键值齐备、无 TAB/缩进问题；目标环境可用 `docker compose -f docker-compose.yml -f docker-compose.demo.yml config` 复核。
 
 ## 4. 实测结果
 
@@ -65,51 +89,71 @@
 
 ```
 python -m unittest discover -s tests
-Ran 16 tests in 2.3s
+Ran 23 tests in 10.4s
 OK
 ```
 
-覆盖：44B 帧布局/字段偏移、时间戳往返、correction 定点（含负值）、驻留累加改帧、配对键相等性、垃圾帧拒绝；引擎侧：sync-first 修正链精确相等、follow-first 乱序配对与出口顺序、仅 Sync 超时缺 Follow、仅 Follow 超时丢孤儿、hold B 时 A 照常且 B 驻留含暂缓时长（断言 ≥250ms）、A 路 80ms 延迟被驻留捕获且两路差值 >50ms、测试侧独立 socket 外部 UDP 入站、reset 清空后可继续服务。
+原有 16 个用例（编解码 8 + 引擎 8）全部保持通过；新增 7 个历史淘汰回归（引擎 test_09~11 + 存储 test_store_eviction 4 个）：
 
-### 4.2 端到端场景核验（对运行中的 uvicorn + 真实 UDP）
+| 用例 | 断言要点 |
+| --- | --- |
+| `test_09_eviction_keeps_recent_pairs_and_hides_retired` | 连续注入超过 `PAIRS_KEEP=3` 后查询只见最近 3 条；旧记录进入 `retired` 仍可被内部 `find_record` 找到；暂缓恢复、在途结束后被回收并产生 `pair-reclaimed`，查询历史始终只剩最近 3 条 |
+| `test_10_evicted_held_path_follow_still_gets_residence` | hold B 期间写满历史：A 路照常转发且修正完整；恢复后 B 对全部（含已淘汰）记录补出的 Follow 均满足 `correction_after_raw = before + residence*65536`，**无原样发出** |
+| `test_11_retired_record_late_frame_pairs_and_overdue_records_missing` | 退出历史后期限内迟到的 Follow 仍配对（事件 `retired=true`）且两路实收带驻留；彻底缺席时看门狗逾时仍写 `timeout/missing=follow` 事件 |
 
-命令：`python scripts/run_scenarios.py --base-url http://127.0.0.1:8000 --udp-host 127.0.0.1 --udp-port 3190`
-结果：**35/35 断言通过，退出码 0**；同一脚本连续跑 3 轮（含 lifespan 重构后的最终代码轮）全部 35/35。下表为**最终代码轮**实测（报告：`data/verify-report-final.json`）：
+### 4.2 小保留上限专项演示（真实 HTTP + 真实 UDP，PAIRS_KEEP=8）
 
-| 场景 | 序号 | 实测关键数据 | 核对结论 |
-| --- | --- | --- | --- |
-| S1 单口延迟（A 设 120ms，原修正 2500ns） | 2101 | **A 驻留 120.543588 ms** → 新修正 **120,546,088 ns**（=2500+120,543,588），下游实收 Follow correction=120,546,088 ns；**B 驻留 0.165178 ms** → 新修正 167,678 ns，下游一致 | A 精确覆盖人为延迟；B 基线亚毫秒；修正链三方一致 |
-| S2 乱序（`/api/drill/reorder`，Follow 先到 gap 60ms） | 2202 | 配对 `order=follow-first`，事件含 `follow-buffered`；两路出口实收顺序均为 `[Sync, Follow_Up]`；A 补驻留 753,880 ns（0.754ms）、B 1,061,257 ns（1.061ms），与下游实收一致 | 乱序可配对、顺序不乱、修正照补 |
-| S3 暂缓一路（hold B 约 0.83s） | 2303 | 暂缓期间 A 收齐两帧、驻留 0.359479ms；**B 零实收**且记录 `sync_egress_wall=null`；恢复后 B 按序补出，**B 驻留 834.005011 ms** → 修正 834,005,011 ns；A 修正 359,479 ns 不受影响 | 一路暂缓另一路照常；暂缓时长如实计入 B 驻留 |
-| S4 配对超时（超时设 0.6s） | 2404/2405 | 仅 Sync → `timeout/missing=follow`，两路各实收 1 帧 Sync、无 Follow；仅 Follow → `timeout/missing=sync`，两路零实收、`follow_forwarded=false`，备注"缓存丢弃" | 缺失均记录；Sync 始终先转发；孤儿 Follow 默认不误导修正 |
-| S5 外部 UDP 客户端（`scripts/ptp_drill.py` 子进程 → :3190） | 2506 | 客户端退出码 0；配对成功；两路均收到转发；A 驻留 259,744 ns（0.260ms）、B 385,111 ns（0.385ms），修正链一致 | 非 API 注入的真实外部 UDP 路径打通 |
+本沙箱无 pip/FastAPI，为端到端验证在 `/tmp` 编写了**仅标准库的临时 HTTP 适配层**挂载**未经改动的真实 `TransparentClock`**（路由与 `app/api.py` 对齐，验证后不进入交付），随后运行交付脚本 `scripts/run_eviction_demo.py`：
 
-三轮 S1 的 A 驻留分别为 120.803 / 120.442 / 120.544 ms（设定 120ms），S3 的 B 驻留为 834.152 / 834.498 / 834.005 ms（暂缓窗口约 0.83s），重复性良好；基线转发驻留（无人工控制）在 0.16–1.2ms 量级，来自 asyncio 调度与 UDP 回环。
+```
+== 汇总: 19/19 项断言通过 ==
+```
+
+| 组 | 实测关键数据 | 结论 |
+| --- | --- | --- |
+| D1 历史淘汰 | 注入 12 对后 `/api/pairs` 恰可见最近 8 条（3004–3011），最早 seq=3000 查询 404 且有 `pair-retired` 事件 | 查询只留最近 K 条，退出历史的记录不再进查询 |
+| D2 期限内补帧 | seq=3200 先退出历史，随后在 1.2s 期限内补发 Follow → 配对成功且事件 `retired=true`；A/B 下游 UDP 实收 Follow correction 分别 362,436ns / 662,194ns（原 100ns + 驻留） | 退出历史不丢配对，两路实收且驻留照补 |
+| D3 逾期缺帧 | seq=3400 退出历史后仍产生 `pair-timeout missing=follow`；两路各仅实收 1 帧 Sync | 看门狗跨淘汰生效，缺帧如实入事件 |
+| D4 暂缓恢复 | hold B 注入 11 对：期间 A 路照常实收（correction 352,169ns）、B 零实收；resume 后队列排空，11 对 B 路 Follow **全部** correction>100ns（最大 ~395,914,003ns，含暂缓驻留），随后 `pair-reclaimed`；统计 retired=35/reclaimed=34 | 旧 Follow 不再原样发出；另一路照常；结束才回收 |
+
+### 4.3 原有端到端场景回归（同一真实引擎 + 真实 UDP）
+
+```
+python scripts/run_scenarios.py --base-url http://127.0.0.1:8000 --udp-host 127.0.0.1 --udp-port 3190
+== 汇总: 35/35 项断言通过 ==（含 S5 外部 ptp_drill.py 子进程经 :3190 真实 UDP 入站）
+```
+
+S1 单口延迟、S2 乱序、S3 暂缓一路（B 驻留 834.591ms 含暂缓时长、A 仅 0.305ms）、S4 双向超时、S5 外部 UDP 全部维持原行为；报告存于 `data/verify-report-shim.json`，专项报告存于 `data/verify-report-demo.json`。
 
 ## 5. Docker Compose 启动方式（在有 Docker 的环境执行）
 
 ```bash
 cd /workspace
-docker compose up --build          # 然后浏览器开 http://localhost:8000/docs 或 /
-docker compose --profile drill run --rm drill   # 容器内复跑 35 项核验
-docker compose --profile test run --rm test     # 容器内跑 16 个单测
+# 常规环境(PAIRS_KEEP 默认 2000)
+docker compose up --build
+docker compose --profile drill run --rm drill      # 35 项核验
+docker compose --profile test run --rm test        # 23 个单测
+
+# 小保留上限演示(PAIRS_KEEP=8): 配对淘汰/缺帧/两路 UDP 实收
+docker compose -f docker-compose.yml -f docker-compose.demo.yml up --build
+docker compose -f docker-compose.yml -f docker-compose.demo.yml run --rm drill-demo
 ```
 
-本沙箱环境**没有 docker/podman 可执行文件、没有 root/sudo、也没有 `/var/run/docker.sock`**，因此无法在此实际构建/启动容器。作为替代验证：
+本沙箱**没有 docker/podman、没有 pip/ensurepip、也没有 FastAPI/uvicorn**，无法实际构建容器或起原生 FastAPI 服务。替代验证：
 
-- `docker-compose.yml` 已用 Docker Compose v2.29.7 `config` 校验通过；
-- 服务用与 Dockerfile `CMD` 相同的入口（`uvicorn app.api:app --host 0.0.0.0 --port 8000`，镜像内另设 `PYTHONPATH=/app`）在 Python 3.11 虚拟环境 + fastapi 0.165/uvicorn 0.55 实跑，全部场景通过；
-- 引擎只依赖 Python 标准库 asyncio/socket 与 `app.ptp`，`requirements.txt` 仅 fastapi/uvicorn（均有 linux wheel），`python:3.11-slim` 基础镜像与本地运行时同版本。
+- Compose 文件做了结构与覆盖合并校验（合并后 `PAIRS_KEEP=8`、超时 1.2s、`drill-demo` 命令正确）；
+- 用临时标准库 HTTP 适配层挂载**真实引擎**跑通全部交付脚本（4.2/4.3），引擎与协议代码路径与容器内完全一致；
+- 引擎仅依赖标准库 asyncio/socket 与 `app.ptp`；`requirements.txt` 未变（fastapi/uvicorn），`python:3.11-slim` 与本地 Python 3.11.2 同大版本。
 
 ## 6. 待补项 / 已知限制
 
-1. **容器内实跑待目标环境复验**：本沙箱无 Docker daemon；请在交付环境执行上面的 Compose 命令，并可用 `drill`/`test` profile 一键留证。
-2. **协议范围是演练最小集**：只实现 Sync/Follow_Up（44B）与本场景需要的字段；未实现 Announce、Delay_Req/Delay_Resp、Pdelay 系列、TLV、单播/IPv6、VLAN，也未使用 PTP 标准 UDP 319（事件）/320（通用）分离端口（演练统一 3190，可经 `INGRESS_PORT` 改）。
-3. **时间戳为软件单调钟**：驻留用 `time.perf_counter_ns()` 在 UDP 回调/`sendto` 前后测量，反映应用转发与队列延迟（实测亚毫秒~毫秒级抖动），不是网卡硬件时间戳；与真实软件交换机/硬件 TC 的逐端口驻留分布会有差异。
-4. **默认观测拓扑为同进程回环**：两个下游 sink 与 TC 同容器（`127.0.0.1:3301/3302`），保证自洽演练与"实收"可核对；对接真实交换机或独立采集点时，用 `PATH_A_TARGET_HOST/PORT`、`PATH_B_TARGET_HOST/PORT` 指向对端，外部用 `scripts/collector.py`、tcpdump 或 Wireshark 交叉验证（注意 Compose 已发布 3301/3302 UDP）。
-5. **运行态为内存存储**：配对/实收/事件是环形缓存，服务重启清空；持久化只有 `data/events.jsonl` 追加审计。API 无鉴权且默认绑 `0.0.0.0`，仅限隔离演练网络；如需长期运行可加认证与 SQLite/时序库。
-6. **hold/delay 是应用层模拟**：队列闸门与 `asyncio.sleep` 用于确定性复现"暂缓一路/单口延迟"并让驻留测量如实反映，不等同真实交换机 QoS/端口阻塞；核验阈值（如延迟 ≥100ms、暂缓驻留 ≥700ms）按本机余量设定，慢 CI 上可放宽 `scripts/run_scenarios.py` 内常量。
-7. **可继续增强**：GitHub Actions 跑 unittest + 起服务跑 `run_scenarios.py`；Prometheus 指标（配对超时数、各路驻留直方图）；与 linuxptp/ptp4l 或真实 GM 的互通测试；把仪表盘的手动操作沉淀为一键场景剧本（API 已全部具备）。
+1. **容器内实跑待目标环境复验**：本沙箱无 Docker daemon/pip；请在交付环境执行第 5 节 Compose 命令，并用 `drill`/`drill-demo`/`test` 三个 profile 留证；`docker compose ... config` 可先做静态复核。
+2. **协议范围是演练最小集**：只实现 Sync/Follow_Up（44B）；未实现 Announce、Delay_Req/Delay_Resp、Pdelay、TLV、单播/IPv6、VLAN，也未使用 PTP 标准 319/320 分离端口（演练统一 3190，可经 `INGRESS_PORT` 改）。
+3. **时间戳为软件单调钟**：驻留取自 `perf_counter_ns()`，反映应用转发与队列延迟，非网卡硬件时间戳。
+4. **回收依赖事件触发**：`reclaim_retired()` 在配对/转发/超时完成点调用；极端情况下若某路 worker 长期暂停（持续 hold），退出历史的记录会保留到恢复转发后才回收——属预期（在途状态仍需用于驻留修正），但长时间极端积压会增加内存占用，生产压测时应结合 `PAIRS_KEEP` 与队列容量评估。
+5. **运行态为内存存储**：配对/实收/事件为环形缓存，重启清空，持久化仅 JSONL 审计；API 无鉴权且默认绑 `0.0.0.0`，限隔离演练网络。
+6. **hold/delay 是应用层模拟**：闸门与 `asyncio.sleep` 用于确定性复现，不等同真实 QoS/端口阻塞；引擎假定所有状态访问在单一 asyncio 事件循环线程（与 FastAPI/uvicorn 部署一致），跨线程直接调用引擎方法不在支持范围内。
+7. **可继续增强**：CI 中跑 unittest + 两套场景脚本；Prometheus 指标（淘汰/回收/超时计数、驻留直方图）；与 linuxptp/ptp4l 互通；同名键序号回绕（sequenceId 16 位）场景的专项演练。
 
 ## 7. 复现实验的最短路径
 
@@ -118,13 +162,18 @@ docker compose --profile test run --rm test     # 容器内跑 16 个单测
 pip install -r requirements.txt
 python -m uvicorn app.api:app --host 0.0.0.0 --port 8000
 
+# 小保留上限演示(推荐): 用覆盖层把 PAIRS_KEEP 压到 8
+docker compose -f docker-compose.yml -f docker-compose.demo.yml up --build
+docker compose -f docker-compose.yml -f docker-compose.demo.yml run --rm drill-demo
+
 # 浏览器: http://localhost:8000/docs
-#   1) POST /api/drill/reorder            -> 看 /api/residence 中 order=follow-first
-#   2) POST /api/paths/path-b/hold        -> POST /api/drill/burst 正常一对
-#      GET /api/paths/path-b/captured     -> 空; GET /api/paths/path-a/captured -> 两帧
-#   3) POST /api/paths/path-b/resume      -> B 路补出, 驻留含暂缓时长
-#   4) PUT /api/config {"pair_timeout_s":0.6} -> POST /api/drill/sync-only
-#      GET /api/pairs?status=timeout      -> missing=follow
+#   1) POST /api/drill/burst 连发 >8 对 -> GET /api/pairs 只见最近 8 条, 事件出现 pair-retired
+#   2) POST /api/drill/sync-only 后再连发挤出历史 -> 期限内 POST /api/drill/follow-only 仍配对
+#   3) POST /api/paths/path-b/hold -> 连发写满历史 -> /resume
+#      GET /api/paths/path-b/captured: 旧 Follow 全部带驻留(>原修正), 事件出现 pair-reclaimed
+#   4) 只发 Sync 不补 Follow: 退出历史后仍有 pair-timeout/missing=follow
 # 终端 B(可选, 自动断言):
-python scripts/run_scenarios.py
+python scripts/run_eviction_demo.py     # 19 项专项断言
+python scripts/run_scenarios.py         # 35 项原有场景断言
+python -m unittest discover -s tests    # 23 个单测(含淘汰回归)
 ```

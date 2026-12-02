@@ -324,6 +324,7 @@ async function loadStats() {
   $('statsKv').innerHTML = `
     <span class="k">入站</span><span class="mono">Sync ${s.ingress_sync} · Follow ${s.ingress_follow_up} · 解析错误 ${s.parse_errors}</span>
     <span class="k">配对</span><span class="mono ok-text">成功 ${s.paired}</span> · <span class="mono bad-text">超时 ${s.timeout}</span>
+    <span class="k">历史</span><span class="mono">退出 ${s.pair_retired ?? 0} · 已回收 ${s.pair_reclaimed ?? 0} · 在途待回收 ${(s.pair_retired ?? 0) - (s.pair_reclaimed ?? 0)}</span>
     <span class="k">出口</span><span class="mono">Sync ${s.egress_sync} · Follow ${s.egress_follow_up} · 错误 ${s.egress_errors}</span>
     <span class="k">下游实收</span><span class="mono">${s.captured} 帧</span>`;
 }

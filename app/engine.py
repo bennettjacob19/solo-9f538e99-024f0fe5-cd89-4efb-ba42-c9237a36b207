@@ -6,12 +6,15 @@
         -> UDP ingress:3190 (Sync / Follow_Up)
         -> PairManager: 按 (domain, sourceClockId, sourcePort, sequenceId) 配对
            Follow_Up 可先到(缓存等待 Sync); 超时记 missing
+           查询历史只保留最近 PAIRS_KEEP 条; 超出的记录标记 retired 退出查询,
+           但看门狗与在途两路 worker 仍可使用, 配对与转发都结束后才回收
         -> 每路 PathWorker 独立 FIFO 队列:
              Sync   到达即排队, 真正 sendto 前打时间戳 => 驻留 = 出口发送时刻 - 入站时刻
              Follow 排在同路 Sync 之后, 发送前把本路驻留(ns*65536)加到 correctionField
         -> UDP 出口 -> 本进程内置下游观测口 :3301(A) / :3302(B) 实收留档
 
 一路 hold 时只有该路 worker 停在闸门上, 另一路队列照常 drain。
+所有状态只在单一 asyncio 事件循环线程内访问(与 FastAPI/uvicorn 部署一致)。
 """
 
 from __future__ import annotations
@@ -327,8 +330,10 @@ class TransparentClock:
             await asyncio.sleep(timeout_s)
         except asyncio.CancelledError:
             return
+        # 记录即使已退出查询历史也仍在 pairs 中, 看门狗照常生效: 逾期就记缺帧
         rec = self.store.pairs.get(key_str)
-        if rec is None or rec.status == "paired":
+        if rec is None or rec.status == "paired" or rec.status == "timeout":
+            self.store.reclaim_retired()
             return
         if rec.sync_ingress_perf_ns is not None and rec.follow_ingress_perf_ns is None:
             rec.status = "timeout"
@@ -337,6 +342,7 @@ class TransparentClock:
             for pr in rec.paths.values():
                 if pr.follow_forwarded is False and pr.follow_egress_perf_ns is None:
                     pr.note = "配对超时: Follow_Up 缺失, 本路无 Follow_Up 发出"
+                    pr.follow_not_expected = True  # 不会再有 Follow, 满足回收条件
         elif rec.follow_ingress_perf_ns is not None and rec.sync_ingress_perf_ns is None:
             rec.status = "timeout"
             rec.missing = "sync"
@@ -356,18 +362,28 @@ class TransparentClock:
             else:
                 for pr in rec.paths.values():
                     pr.note = "配对超时: 缺失 Sync, Follow_Up 缓存丢弃(无法计算驻留修正)"
+                    pr.follow_not_expected = True  # drop 策略下不会发出该 Follow
         else:
             rec.status = "timeout"
             rec.missing = "unknown"
             message = f"配对超时({timeout_s:.2f}s): {key_str} 状态异常"
+        rec.watchdog_task = None
         self.store.stats["timeout"] += 1
         self.store.add_event("pair-timeout", message, key=key_str, missing=rec.missing,
-                             action=self.settings.timeout_action)
+                             action=self.settings.timeout_action, retired=rec.retired)
+        self.store.reclaim_retired()
 
     def _handle_message(self, msg, recv_ns: int) -> None:  # msg: PtpMessage
         key = msg.key
         key_str = str(key)
-        rec = self.store.get_or_create_pair(key)
+        existing = self.store.find_record(key_str)
+        if existing is not None and existing.retired and not existing.reclaimed and not existing.is_terminal():
+            # 记录已退出查询历史, 但配对看门狗仍在原期限内: 另一帧赶到仍照常配对,
+            # 不新建记录、不丢配对。逾期则由看门狗在事件中记缺帧。
+            rec = existing
+        else:
+            # 查询历史内正常取/建; 同名旧记录已终结时 get_or_create 会另起一轮配对
+            rec = self.store.get_or_create_pair(key)
 
         if msg.message_type == MSG_SYNC:
             self.store.stats["ingress_sync"] += 1
@@ -377,15 +393,16 @@ class TransparentClock:
 
             follow_first_pair = rec.follow_ingress_perf_ns is not None and rec.status != "paired"
             if follow_first_pair:
-                # Follow_Up 先到并已缓存; Sync 到达 -> 立即配对(乱序但不超时)
+                # Follow_Up 先到并已缓存; Sync 到达 -> 立即配对(乱序但不超时; 含已退出历史的记录)
                 rec.order = "follow-first"
                 rec.status = "paired"
                 rec.paired_wall = wall_now()
                 if rec.watchdog_task is not None:
                     rec.watchdog_task.cancel()
+                    rec.watchdog_task = None
                 self.store.stats["paired"] += 1
                 self.store.add_event("paired", f"{key_str} 配对成功(Follow_Up 先到, 乱序)", order="follow-first",
-                                     key=key_str)
+                                     key=key_str, retired=rec.retired)
                 for rt in self.paths.values():
                     pr = rec.paths[rt.cfg.path_id]
                     if rec.follow_msg is not None:
@@ -398,12 +415,14 @@ class TransparentClock:
                             OutItem("follow", key_str, rec.follow_msg.raw,
                                     base_correction_raw=rec.follow_msg.correction_raw),
                         )
+                self.store.reclaim_retired()
             else:
-                rec.status = "awaiting-follow"
+                if rec.status != "paired":
+                    rec.status = "awaiting-follow"
                 self._arm_watchdog(rec)
                 self.store.add_event(
                     "sync-ingress", f"入站 Sync seq={msg.sequence_id} domain={msg.domain} -> 两路排队发出",
-                    key=key_str,
+                    key=key_str, retired=rec.retired,
                 )
                 for rt in self.paths.values():
                     self._enqueue(rt, OutItem("sync", key_str, msg.raw))
@@ -421,8 +440,10 @@ class TransparentClock:
                 rec.paired_wall = wall_now()
                 if rec.watchdog_task is not None:
                     rec.watchdog_task.cancel()
+                    rec.watchdog_task = None
                 self.store.stats["paired"] += 1
-                self.store.add_event("paired", f"{key_str} 配对成功(Sync 先到)", order="sync-first", key=key_str)
+                self.store.add_event("paired", f"{key_str} 配对成功(Sync 先到)", order="sync-first",
+                                     key=key_str, retired=rec.retired)
                 for rt in self.paths.values():
                     pr = rec.paths[rt.cfg.path_id]
                     pr.correction_before_raw = msg.correction_raw
@@ -431,13 +452,15 @@ class TransparentClock:
                         rt,
                         OutItem("follow", key_str, msg.raw, base_correction_raw=msg.correction_raw),
                     )
+                self.store.reclaim_retired()
             else:
-                rec.status = "awaiting-sync"
+                if rec.status != "paired":
+                    rec.status = "awaiting-sync"
                 self._arm_watchdog(rec)
                 self.store.add_event(
                     "follow-buffered",
                     f"入站 Follow_Up seq={msg.sequence_id}: Sync 未到, 先缓存等待(允许 Follow_Up 先到)",
-                    key=key_str, correction_ns=round(msg.correction_ns, 6),
+                    key=key_str, correction_ns=round(msg.correction_ns, 6), retired=rec.retired,
                 )
 
     def _enqueue(self, rt: PathRuntime, item: OutItem) -> None:
@@ -467,7 +490,7 @@ class TransparentClock:
             # 单口人为延迟: 发生在 Sync 实际发送之前, 会被驻留测量如实捕获
             await asyncio.sleep(rt.delay_ms / 1000.0)
 
-        rec = self.store.pairs.get(item.key_str)
+        rec = self.store.find_record(item.key_str)
         pr = rec.paths.get(rt.cfg.path_id) if rec else None
 
         if item.kind == "sync":
@@ -490,33 +513,44 @@ class TransparentClock:
                 key=item.key_str,
                 residence_ns=(pr.residence_ns if pr else None),
                 residence_ms=(round(pr.residence_ns / 1e6, 6) if pr and pr.residence_ns is not None else None),
+                retired=(rec.retired if rec else None),
             )
             return
 
         # follow
         frame_to_send = item.frame
-        if pr is not None:
-            pr.correction_before_raw = item.base_correction_raw if item.base_correction_raw is not None else pr.correction_before_raw
-            if pr.residence_ns is not None and item.base_correction_raw is not None:
-                new_raw = item.base_correction_raw + pr.residence_ns * CORRECTION_SCALE
-                frame_to_send = patch_correction(item.frame, new_raw)
-                pr.residence_added_ns = pr.residence_ns
-                pr.correction_after_raw = new_raw
-                pr.correction_after_ns = new_raw / CORRECTION_SCALE
-            else:
-                pr.correction_after_raw = pr.correction_before_raw
-                pr.correction_after_ns = pr.correction_before_ns
-                if item.note:
-                    pr.note = item.note
+        if rec is None or pr is None:
+            # 记录已被回收/复位, 无法核算驻留: 绝不原样发出旧 Follow_Up 漏加驻留, 记事件丢弃
+            self.store.stats["egress_errors"] += 1
+            rt.errors += 1
+            self.store.add_event(
+                "egress-follow-dropped",
+                f"{rt.cfg.path_id} 丢弃 Follow_Up seq={self._seq_of(item.frame)}: 配对记录已不存在, "
+                "无法补驻留(禁止原样发出漏加修正)",
+                key=item.key_str,
+                note=item.note,
+            )
+            return
+        pr.correction_before_raw = item.base_correction_raw if item.base_correction_raw is not None else pr.correction_before_raw
+        if pr.residence_ns is not None and item.base_correction_raw is not None:
+            new_raw = item.base_correction_raw + pr.residence_ns * CORRECTION_SCALE
+            frame_to_send = patch_correction(item.frame, new_raw)
+            pr.residence_added_ns = pr.residence_ns
+            pr.correction_after_raw = new_raw
+            pr.correction_after_ns = new_raw / CORRECTION_SCALE
+        else:
+            pr.correction_after_raw = pr.correction_before_raw
+            pr.correction_after_ns = pr.correction_before_ns
+            if item.note:
+                pr.note = item.note
         send_ns = perf_now()
         assert rt.egress_transport is not None and rt.target_addr is not None
         rt.egress_transport.sendto(frame_to_send, rt.target_addr)
         rt.follow_sent += 1
         self.store.stats["egress_follow_up"] += 1
-        if pr is not None:
-            pr.follow_egress_perf_ns = send_ns
-            pr.follow_egress_wall = wall_now()
-            pr.follow_forwarded = True
+        pr.follow_egress_perf_ns = send_ns
+        pr.follow_egress_wall = wall_now()
+        pr.follow_forwarded = True
         self.store.add_event(
             "egress-follow",
             f"{rt.cfg.path_id} 发出 Follow_Up seq={self._seq_of(item.frame)} "
@@ -526,7 +560,10 @@ class TransparentClock:
             key=item.key_str,
             residence_ns=(pr.residence_ns if pr else None),
             correction_after_ns=(round(pr.correction_after_ns, 6) if pr and pr.correction_after_ns is not None else None),
+            retired=(rec.retired if rec else None),
         )
+        # 退出历史的记录: 两路转发都结束后在此回收(配对此前已完成)
+        self.store.reclaim_retired()
 
     @staticmethod
     def _seq_of(frame: bytes) -> int:

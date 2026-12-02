@@ -2,9 +2,13 @@
 # 启动: docker compose up --build
 # 文档: http://localhost:8000/docs   仪表盘: http://localhost:8000/
 #
+# 小保留上限演示(配对淘汰/缺帧/两路 UDP 实收, PAIRS_KEEP=8):
+#   docker compose -f docker-compose.yml -f docker-compose.demo.yml up --build
+#   docker compose -f docker-compose.yml -f docker-compose.demo.yml run --rm drill-demo
+#
 # 可选:
 #   docker compose --profile drill run --rm drill     # 容器内跑完整场景核验(含外部 UDP 客户端)
-#   docker compose --profile test run --rm test       # 跑单元/引擎测试
+#   docker compose --profile test run --rm test       # 跑 23 个单元/引擎/存储测试
 
 services:
   ptp-tc:
@@ -33,6 +37,8 @@ services:
       SINK_B_PORT: "3302"
       PAIR_TIMEOUT_S: "2.0"
       PAIR_TIMEOUT_ACTION: "drop"   # drop | forward-raw
+      # 配对查询历史保留上限: 超出后最早的记录退出查询(在途转发/看门狗仍有效, 完成后回收)
+      PAIRS_KEEP: "2000"
       EVENT_LOG_PATH: "/app/data/events.jsonl"
     volumes:
       - ./data:/app/data
@@ -58,6 +64,22 @@ services:
     volumes:
       - ./data:/app/data
     command: ["python", "scripts/run_scenarios.py"]
+
+  # 小保留上限专项演示(配合 docker-compose.demo.yml 启用):
+  #   历史淘汰时的配对/缺帧/两路 UDP 实收与暂缓恢复修正
+  drill-demo:
+    build: .
+    profiles: ["drill-demo"]
+    container_name: ptp-demo-runner
+    depends_on:
+      ptp-tc:
+        condition: service_healthy
+    environment:
+      BASE_URL: "http://ptp-tc:8000"
+      REPORT_PATH: "/app/data/verify-report-demo.json"
+    volumes:
+      - ./data:/app/data
+    command: ["python", "scripts/run_eviction_demo.py"]
 
   test:
     build: .

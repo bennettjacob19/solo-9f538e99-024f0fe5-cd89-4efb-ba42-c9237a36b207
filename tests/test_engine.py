@@ -15,7 +15,7 @@ from app.engine import TransparentClock
 from app.ptp import PairKey, build_follow_up, build_sync
 
 
-def make_settings(pair_timeout_s: float = 0.5) -> Settings:
+def make_settings(pair_timeout_s: float = 0.5, pairs_keep: int = 500) -> Settings:
     return Settings(
         http_host="127.0.0.1",
         http_port=0,
@@ -26,7 +26,7 @@ def make_settings(pair_timeout_s: float = 0.5) -> Settings:
         timeout_action="drop",
         event_log_path="",
         captured_per_path=300,
-        pairs_keep=500,
+        pairs_keep=pairs_keep,
         paths=(
             PathConfig("path-a", "A路", "127.0.0.1", 0, 0),
             PathConfig("path-b", "B路", "127.0.0.1", 0, 0),
@@ -199,6 +199,145 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         seq2 = 1009
         await self.engine.inject_burst(sequence_id=seq2)
         await self._wait_paired(seq2)
+
+    async def test_09_eviction_keeps_recent_pairs_and_hides_retired(self) -> None:
+        """查询历史只保留最近 PAIRS_KEEP 条; 退出历史的记录不再进入查询, 但不被销毁。"""
+        engine = TransparentClock(make_settings(pairs_keep=3))
+        await engine.start()
+        try:
+            # 暂缓 B 路: 退出历史的记录因 B 路在途而保留在 retired 中, 可稳定观测
+            engine.set_held("path-b", True)
+            await asyncio.sleep(0.1)
+            for seq in range(1100, 1105):
+                await engine.inject_burst(sequence_id=seq, gap_ms=2)
+                await asyncio.sleep(0.03)
+            await asyncio.sleep(0.2)
+            # 查询面只看见最近 3 条(新 -> 旧)
+            visible = [r.key.sequence_id for r in engine.store.list_pairs(limit=100)]
+            self.assertEqual(visible, [1104, 1103, 1102])
+            self.assertIsNone(engine.store.get_pair(self.key(1100)))
+            # 旧记录退出历史后仍可被内部转发核算找到(含驻留核算所需的全部状态)
+            retired_ids = sorted(r.key.sequence_id for r in engine.store.list_retired())
+            self.assertEqual(retired_ids, [1100, 1101])
+            for seq in (1100, 1101):
+                rec = engine.store.find_record(str(self.key(seq)))
+                self.assertIsNotNone(rec)
+                self.assertTrue(rec.retired)
+                self.assertFalse(rec.reclaimed)
+            self.assertGreaterEqual(engine.store.stats["pair_retired"], 2)
+            self.assertIn("pair-retired", {e.kind for e in engine.store.events})
+            # 恢复 B 路: 在途转发结束后退出历史的记录被回收, 查询历史仍只剩最近 3 条
+            engine.set_held("path-b", False)
+            await wait_until(lambda: engine.store.retired == {})
+            self.assertIsNone(engine.store.find_record(str(self.key(1100))))
+            self.assertGreaterEqual(engine.store.stats["pair_reclaimed"], 2)
+            self.assertEqual(
+                [r.key.sequence_id for r in engine.store.list_pairs(limit=100)],
+                [1104, 1103, 1102],
+            )
+            self.assertIn("pair-reclaimed", {e.kind for e in engine.store.events})
+        finally:
+            await engine.stop()
+
+    async def test_10_evicted_held_path_follow_still_gets_residence(self) -> None:
+        """一路暂缓期间历史写满: 恢复后旧 Follow_Up 仍按本路 Sync 驻留修正, 另一路照常。"""
+        engine = TransparentClock(make_settings(pairs_keep=3))
+        await engine.start()
+        try:
+            engine.set_held("path-b", True)
+            await asyncio.sleep(0.1)
+            seqs = list(range(1200, 1205))  # keep=3 -> 1200/1201/1202 退出查询历史
+            for seq in seqs:
+                await engine.inject_burst(sequence_id=seq, gap_ms=3, correction_ns=100.0)
+                await asyncio.sleep(0.04)
+            await asyncio.sleep(0.3)  # A 路全部 drain
+            # A 路(未暂缓)在 B 暂缓期间照常转发, 且修正链完整(原修正 100ns + 驻留)
+            for seq in seqs:
+                caps_a = await self._wait_caps_on(engine, "path-a", seq, ["Sync", "Follow_Up"])
+                follow = caps_a[-1]
+                self.assertEqual(follow.message_type, "Follow_Up")
+                self.assertGreater(follow.correction_ns, 100.0)
+                rec_a = engine.store.find_record(str(self.key(seq)))
+                if rec_a is not None:
+                    pa = rec_a.paths["path-a"]
+                    self.assertAlmostEqual(follow.correction_ns, pa.correction_after_ns, places=3)
+            # 被淘汰记录确实已退出查询历史
+            self.assertIsNone(engine.store.get_pair(self.key(seqs[0])))
+            self.assertTrue(engine.store.find_record(str(self.key(seqs[0]))).retired)
+            engine.set_held("path-b", False)
+            for seq in seqs:
+                caps_b = await self._wait_caps_on(engine, "path-b", seq, ["Sync", "Follow_Up"])
+                # 关键断言: 恢复后补出的旧 Follow_Up 绝不能原样发出(漏加驻留)
+                self.assertGreater(caps_b[-1].correction_ns, 100.0)
+                rec = engine.store.find_record(str(self.key(seq)))
+                if rec is not None:  # 可能已被回收
+                    pb = rec.paths["path-b"]
+                    self.assertTrue(pb.follow_forwarded)
+                    self.assertEqual(pb.correction_after_raw,
+                                     pb.correction_before_raw + pb.residence_ns * 65536)
+            await wait_until(lambda: all(
+                engine.store.find_record(str(self.key(s))) is None for s in seqs[:3]))
+        finally:
+            await engine.stop()
+
+    async def test_11_retired_record_late_frame_pairs_and_overdue_records_missing(self) -> None:
+        """退出历史后: 另一帧在原期限内到达照常配对; 逾期在事件中记缺帧。"""
+        engine = TransparentClock(make_settings(pair_timeout_s=0.5, pairs_keep=3))
+        await engine.start()
+        try:
+            # (a) 只发 Sync, 记录被挤出查询历史; 期限内迟到的 Follow_Up 仍配对
+            seq = 1300
+            await engine.inject_single("sync", sequence_id=seq)
+            await asyncio.sleep(0.05)
+            for i in range(1, 5):
+                await engine.inject_burst(sequence_id=seq + i, gap_ms=2)
+                await asyncio.sleep(0.03)
+            rec = engine.store.find_record(str(self.key(seq)))
+            self.assertIsNotNone(rec)
+            self.assertTrue(rec.retired)  # 已退出查询历史
+            self.assertIsNone(engine.store.get_pair(self.key(seq)))
+            await engine.inject_single("follow", sequence_id=seq, correction_ns=100.0)
+            await asyncio.sleep(0.2)
+            paired = [e for e in engine.store.events
+                      if e.kind == "paired" and e.data.get("key") == str(self.key(seq))]
+            self.assertTrue(paired and paired[-1].data.get("retired") is True)
+            for pid in ("path-a", "path-b"):
+                caps = await self._wait_caps_on(engine, pid, seq, ["Sync", "Follow_Up"])
+                self.assertGreater(caps[-1].correction_ns, 100.0)  # 迟到配对也补了驻留
+            await wait_until(lambda: engine.store.find_record(str(self.key(seq))) is None)
+
+            # (b) 彻底缺席另一帧: 退出历史不影响看门狗, 逾期仍记 missing
+            seq2 = 1400
+            await engine.inject_single("sync", sequence_id=seq2)
+            await asyncio.sleep(0.05)
+            for i in range(1, 5):
+                await engine.inject_burst(sequence_id=seq2 + i, gap_ms=2)
+                await asyncio.sleep(0.03)
+            self.assertTrue(engine.store.find_record(str(self.key(seq2))).retired)
+
+            def timed_out_event() -> bool:
+                return bool([
+                    e for e in engine.store.events
+                    if e.kind == "pair-timeout" and e.data.get("key") == str(self.key(seq2))
+                ])
+
+            self.assertTrue(await wait_until(timed_out_event, timeout=3.0))
+            ev = [e for e in engine.store.events
+                  if e.kind == "pair-timeout" and e.data.get("key") == str(self.key(seq2))]
+            self.assertTrue(ev and ev[-1].data.get("missing") == "follow")
+            # 缺 Follow 的超时记录在事件记录后即可回收(本路不会再有 Follow)
+            await wait_until(lambda: engine.store.find_record(str(self.key(seq2))) is None, timeout=3.0)
+        finally:
+            await engine.stop()
+
+    async def _wait_caps_on(self, engine: TransparentClock, path_id: str, seq: int,
+                            types: list[str], timeout: float = 6.0):
+        def pred() -> bool:
+            caps = list(reversed(engine.store.list_captured(path_id, sequence_id=seq)))
+            return [c.message_type for c in caps] == types
+        self.assertTrue(await wait_until(pred, timeout),
+                        f"{path_id} seq={seq} 实收未达 {types}")
+        return list(reversed(engine.store.list_captured(path_id, sequence_id=seq)))
 
 
 if __name__ == "__main__":

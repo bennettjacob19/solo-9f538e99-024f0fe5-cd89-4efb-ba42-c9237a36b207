@@ -131,6 +131,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "ingress_target_host": s.ingress_target_host,
             "pair_timeout_s": s.pair_timeout_s,
             "timeout_action": s.timeout_action,
+            "pairs_keep": s.pairs_keep,
             "event_log_path": s.event_log_path,
             "paths": [rt.status_dict() for rt in engine.paths.values()],
         }
